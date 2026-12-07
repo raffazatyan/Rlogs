@@ -1,0 +1,237 @@
+import Foundation
+
+/// A Flutter app Rlogs is attached to.
+struct Source: Identifiable, Hashable {
+    let id: String          // ws URL
+    var device: String
+    var app: String?
+}
+
+/// Finds running Flutter apps (debug/profile) on Android devices/emulators (adb logcat)
+/// and iOS simulators on this Mac (Bonjour `_dartVmService._tcp`), then attaches a VMServiceClient.
+@MainActor
+final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    private let onEntry: @Sendable (LogEntry) -> Void
+    private let onSourcesChanged: ([Source]) -> Void
+
+    private var clients: [String: VMServiceClient] = [:]
+    private var sources: [String: Source] = [:]
+    /// URIs that failed or closed — don't hammer them again.
+    private var dead = Set<String>()
+    private var androidNames: [String: String] = [:]
+
+    private let browser = NetServiceBrowser()
+    private var resolving: [NetService] = []
+    private var timer: Timer?
+
+    init(onEntry: @escaping @Sendable (LogEntry) -> Void, onSourcesChanged: @escaping ([Source]) -> Void) {
+        self.onEntry = onEntry
+        self.onSourcesChanged = onSourcesChanged
+        super.init()
+    }
+
+    func start() {
+        browser.delegate = self
+        browser.searchForServices(ofType: "_dartVmService._tcp.", inDomain: "local.")
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.scanAndroid() }
+        }
+        scanAndroid()
+    }
+
+    /// Manual attach — paste the "Dart VM service is listening on …" URL.
+    func connect(uri: String, device: String = "Manual") {
+        guard let url = VMServiceClient.wsURL(from: uri) else { return }
+        dead.remove(url.absoluteString)
+        attach(url, device: device)
+    }
+
+    private func attach(_ url: URL, device: String) {
+        let key = url.absoluteString
+        guard clients[key] == nil, !dead.contains(key) else { return }
+        NSLog("Rlogs: attach \(key) [\(device)]")
+        let client = VMServiceClient(
+            wsURL: url, deviceLabel: device,
+            onEntry: onEntry,
+            onAppName: { [weak self] name in
+                Task { @MainActor in
+                    self?.sources[key]?.app = name
+                    self?.publish()
+                }
+            },
+            onClose: { [weak self] in
+                Task { @MainActor in self?.detach(key) }
+            })
+        clients[key] = client
+        sources[key] = Source(id: key, device: device)
+        publish()
+        Task { await client.start() }
+    }
+
+    private func detach(_ key: String) {
+        clients[key] = nil
+        sources[key] = nil
+        dead.insert(key)
+        publish()
+    }
+
+    private func publish() {
+        // Only show sources that actually produced an app name (i.e. handshake succeeded).
+        onSourcesChanged(sources.values.filter { $0.app != nil }.sorted { $0.device < $1.device })
+    }
+
+    // MARK: - Android
+
+    nonisolated static let adbPath: String? = {
+        let env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            env["ANDROID_HOME"].map { "\($0)/platform-tools/adb" },
+            env["ANDROID_SDK_ROOT"].map { "\($0)/platform-tools/adb" },
+            "\(home)/Library/Android/sdk/platform-tools/adb",
+            "/opt/homebrew/bin/adb", "/usr/local/bin/adb",
+        ].compactMap { $0 }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }()
+
+    private var scanning = false
+
+    private func scanAndroid() {
+        guard let adb = Self.adbPath, !scanning else { return }
+        scanning = true
+        let known = Set(clients.keys).union(dead)
+        let names = androidNames
+        Task.detached {
+            var found: [(URL, String, String, String?)] = []  // url, device, serial, name
+            let devices = Shell.run(adb, ["devices"])
+                .split(separator: "\n").dropFirst()
+                .compactMap { line -> String? in
+                    let parts = line.split(separator: "\t")
+                    return parts.count == 2 && parts[1] == "device" ? String(parts[0]) : nil
+                }
+            for serial in devices {
+                let log = Shell.run(adb, ["-s", serial, "logcat", "-d", "-v", "raw", "-s", "flutter:I"])
+                guard let line = log.split(separator: "\n").last(where: { $0.contains("Dart VM service is listening on") }),
+                      let range = line.range(of: "http://"),
+                      let devURL = URL(string: String(line[range.lowerBound...]).trimmingCharacters(in: .whitespaces)),
+                      let devPort = devURL.port else { continue }
+                let token = devURL.path   // "/TOKEN=/"
+                let marker = "android:\(serial):\(devPort)\(token)"
+                if known.contains(where: { $0.hasSuffix("#" + marker) }) { continue }
+
+                let fwd = Shell.run(adb, ["-s", serial, "forward", "tcp:0", "tcp:\(devPort)"])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let hostPort = Int(fwd),
+                      var url = VMServiceClient.wsURL(from: "http://127.0.0.1:\(hostPort)\(token)") else { continue }
+                url = URL(string: url.absoluteString + "#" + marker)!
+                var name = names[serial]
+                if name == nil {
+                    let avd = Shell.run(adb, ["-s", serial, "emu", "avd", "name"])
+                        .components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let model = Shell.run(adb, ["-s", serial, "shell", "getprop", "ro.product.model"])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    name = serial.hasPrefix("emulator") ? (avd ?? model) : (model.isEmpty ? serial : model)
+                }
+                found.append((url, "Android · \(name ?? serial)", serial, name))
+            }
+            let result = found
+            await MainActor.run {
+                for (url, device, serial, name) in result {
+                    if let name { self.androidNames[serial] = name }
+                    // De-dupe on the marker (host port differs per forward).
+                    let marker = url.fragment ?? ""
+                    if self.clients.keys.contains(where: { $0.hasSuffix("#" + marker) })
+                        || self.dead.contains(where: { $0.hasSuffix("#" + marker) }) { continue }
+                    self.attach(url, device: device)
+                }
+                self.scanning = false
+            }
+        }
+    }
+
+    // MARK: - iOS (Bonjour)
+
+    nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        MainActor.assumeIsolated {
+            service.delegate = self
+            resolving.append(service)
+            service.resolve(withTimeout: 5)
+        }
+    }
+
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        MainActor.assumeIsolated {
+            resolving.removeAll { $0 === sender }
+            guard let txt = sender.txtRecordData() else { return }
+            let dict = NetService.dictionary(fromTXTRecord: txt)
+            let auth = dict["authCode"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let host = Self.isLocal(sender.hostName) ? "127.0.0.1" : (sender.hostName ?? "127.0.0.1")
+            let path = auth.isEmpty ? "/" : "/\(auth)/"
+            // Only apps running on this Mac (iOS simulators). Flutter apps on other people's
+            // iPhones in the same Wi-Fi also advertise _dartVmService — ignore them.
+            guard Self.isLocal(sender.hostName),
+                  let url = VMServiceClient.wsURL(from: "http://\(host):\(sender.port)\(path)") else { return }
+            let port = sender.port, fallback = sender.name
+            Task.detached {
+                let name = Self.simulatorName(listeningOn: port) ?? fallback
+                await MainActor.run { self.attach(url, device: "iOS Simulator · \(name)") }
+            }
+        }
+    }
+
+    /// Maps a VM service port on this Mac to the simulator running it, e.g. "iPhone Air (iOS 26.4)".
+    /// The app process lives under ~/Library/Developer/CoreSimulator/Devices/<UDID>/…
+    nonisolated static func simulatorName(listeningOn port: Int) -> String? {
+        let pid = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
+            .split(separator: "\n").first.map(String.init)
+        guard let pid else { return nil }
+        let path = Shell.run("/bin/ps", ["-o", "comm=", "-p", pid])
+        guard let r = path.range(of: #"CoreSimulator/Devices/([0-9A-Fa-f-]{36})/"#, options: .regularExpression)
+        else { return nil }
+        let udid = String(path[r].dropFirst("CoreSimulator/Devices/".count).dropLast())
+        let json = Shell.run("/usr/bin/xcrun", ["simctl", "list", "devices", "-j"], timeout: 8)
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let byRuntime = obj["devices"] as? [String: [[String: Any]]] else { return nil }
+        for (runtime, devices) in byRuntime {
+            guard let d = devices.first(where: { ($0["udid"] as? String) == udid }),
+                  let name = d["name"] as? String else { continue }
+            // "com.apple.CoreSimulator.SimRuntime.iOS-26-4" -> "iOS 26.4"
+            let os = runtime.split(separator: ".").last.map {
+                let parts = $0.split(separator: "-")
+                return parts.first.map { String($0) + " " + parts.dropFirst().joined(separator: ".") } ?? String($0)
+            }
+            return os.map { "\(name) (\($0))" } ?? name
+        }
+        return nil
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        MainActor.assumeIsolated { resolving.removeAll { $0 === sender } }
+    }
+
+    private static func isLocal(_ hostName: String?) -> Bool {
+        guard let h = hostName?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { return true }
+        let me = (Host.current().localizedName ?? "").lowercased().replacingOccurrences(of: " ", with: "-")
+        let mine = ProcessInfo.processInfo.hostName.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return h == mine || h.hasPrefix(me) || h == "localhost"
+    }
+}
+
+enum Shell {
+    /// Runs a command, killing it after `timeout` seconds (adb can hang on unauthorized/asleep devices).
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 4) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        do { try p.run() } catch { return "" }
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killer.cancel()
+        return String(decoding: data, as: UTF8.self)
+    }
+}
