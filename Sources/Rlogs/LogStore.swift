@@ -67,10 +67,17 @@ final class LogStore {
     }
 
     func add(_ entry: LogEntry) {
-        guard !paused else { return }
         var entry = entry
         if entry.sentProject == nil && !entry.project.isEmpty { entry.sentProject = entry.project }
         entry.project = projectName(for: entry)
+        // Completion of a request already shown as pending: replace that row in place
+        // (even while paused, so it doesn't stay stuck at "…").
+        if let i = entries.lastIndex(where: { $0.id == entry.id }) {
+            entries[i] = entry
+            if !entry.isPending { persist(entry) }
+            return
+        }
+        guard !paused else { return }
         // Keep chronological order (history pulled on reconnect can arrive late).
         if let last = entries.last, last.receivedAt > entry.receivedAt {
             let idx = entries.lastIndex { $0.receivedAt <= entry.receivedAt }.map { $0 + 1 } ?? 0
@@ -79,7 +86,7 @@ final class LogStore {
             entries.append(entry)
         }
         if entries.count > Self.maxEntries { entries.removeFirst(entries.count - Self.maxEntries) }
-        persist(entry)
+        if !entry.isPending { persist(entry) }
     }
 
     func clear() { entries.removeAll() }

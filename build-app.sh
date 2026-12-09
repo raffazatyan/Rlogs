@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 VERSION=$(cat VERSION)
 BUILD=$(date +%Y%m%d%H%M)
 swift build -c release
-APP="build/Rlogs.app"
+APP="build.noindex/Rlogs.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/Rlogs "$APP/Contents/MacOS/Rlogs"

@@ -16,6 +16,8 @@ struct LogEntry: Identifiable, Codable, Hashable {
     var error: String?
     /// Project name the app itself sent via POST /log (kept as fallback when no base URL matches).
     var sentProject: String?
+    /// In-flight request (response not complete yet); replaced by the final entry with the same id.
+    var isPending = false
 
     enum CodingKeys: String, CodingKey {
         case project, device, method, url, statusCode, durationMs

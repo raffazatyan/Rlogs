@@ -8,6 +8,8 @@ actor VMServiceClient {
     private let onEntry: @Sendable (LogEntry) -> Void
     private let onAppName: @Sendable (String) -> Void
     private let onClose: @Sendable () -> Void
+    /// Returns false if another client is already attached to the same VM (e.g. app VM + its DDS proxy).
+    private let claim: @Sendable (String) async -> Bool
 
     private var task: URLSessionWebSocketTask?
     private var nextId = 0
@@ -15,17 +17,21 @@ actor VMServiceClient {
     private var isolates: [String] = []
     private var lastTimestamp: [String: Int] = [:]
     private var seen = Set<String>()
+    /// Requests already shown as pending, keyed like `seen` -> LogEntry id to replace on completion.
+    private var inFlight: [String: UUID] = [:]
     private var running = false
 
     init(wsURL: URL, deviceLabel: String,
          onEntry: @escaping @Sendable (LogEntry) -> Void,
          onAppName: @escaping @Sendable (String) -> Void,
-         onClose: @escaping @Sendable () -> Void) {
+         onClose: @escaping @Sendable () -> Void,
+         claim: @escaping @Sendable (String) async -> Bool) {
         self.wsURL = wsURL
         self.deviceLabel = deviceLabel
         self.onEntry = onEntry
         self.onAppName = onAppName
         self.onClose = onClose
+        self.claim = claim
     }
 
     struct RPCError: Error { let message: String }
@@ -40,6 +46,14 @@ actor VMServiceClient {
         Task { await self.receiveLoop() }
 
         do {
+            // Same VM can be reachable via several URLs (Flutter's DDS advertises itself over
+            // Bonjour too) — attach only once per VM, or every request shows up twice.
+            let vm = try await call("getVM")
+            let identity = "\(vm["pid"] ?? "?")@\(vm["startTime"] ?? "?")"
+            guard await claim(identity) else {
+                NSLog("Rlogs: \(wsURL) is a duplicate of an attached VM (\(identity)) — skipping")
+                stop(); return
+            }
             try await refreshIsolates()
             guard !isolates.isEmpty else { throw RPCError(message: "no isolates") }
         } catch {
@@ -157,22 +171,36 @@ actor VMServiceClient {
         for req in profile["requests"] as? [[String: Any]] ?? [] {
             guard let id = (req["id"] as? String) ?? (req["id"] as? Int).map(String.init) else { continue }
             let key = "\(iso)#\(id)"
+            guard !seen.contains(key) else { continue }
             let request = req["request"] as? [String: Any]
             let response = req["response"] as? [String: Any]
-            let finished = req["endTime"] != nil || request?["error"] != nil || response?["error"] != nil
-            guard finished, !seen.contains(key) else { continue }
+            // Top-level `endTime` only means the request was sent; the response is done
+            // when `isResponseComplete` / `response.endTime` is set (or on error).
+            let failed = request?["error"] != nil || response?["error"] != nil
+            let finished = failed || req["isResponseComplete"] as? Bool == true || response?["endTime"] != nil
+            let entryId = inFlight[key] ?? UUID()
+
+            guard finished else {
+                // Show it as pending now; the same row is replaced once the response completes.
+                if inFlight[key] == nil {
+                    inFlight[key] = entryId
+                    onEntry(makeEntry(summary: req, detail: [:], id: entryId, pending: true))
+                }
+                continue
+            }
             seen.insert(key)
+            inFlight[key] = nil
 
             let respHeaders = Self.headers(response?["headers"])
             var detail: [String: Any] = [:]
             if !Self.isMedia(respHeaders) {
                 detail = (try? await call("ext.dart.io.getHttpProfileRequest", ["isolateId": iso, "id": id])) ?? [:]
             }
-            onEntry(makeEntry(summary: req, detail: detail))
+            onEntry(makeEntry(summary: req, detail: detail, id: entryId, pending: false))
         }
     }
 
-    private func makeEntry(summary: [String: Any], detail: [String: Any]) -> LogEntry {
+    private func makeEntry(summary: [String: Any], detail: [String: Any], id: UUID, pending: Bool) -> LogEntry {
         let request = (detail["request"] ?? summary["request"]) as? [String: Any]
         let response = (detail["response"] ?? summary["response"]) as? [String: Any]
         let start = summary["startTime"] as? Int
@@ -194,6 +222,8 @@ actor VMServiceClient {
                 : Self.body(detail["responseBody"], headers: respHeaders),
             error: (request?["error"] ?? response?["error"]) as? String
         )
+        entry.id = id
+        entry.isPending = pending
         if let start { entry.receivedAt = Date(timeIntervalSince1970: Double(start) / 1_000_000) }
         return entry
     }

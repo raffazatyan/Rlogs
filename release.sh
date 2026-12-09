@@ -8,15 +8,15 @@ NOTES="${2:-}"
 [ -n "$(git status --porcelain -- Sources)" ] && echo "Note: uncommitted Sources changes will be included."
 echo "$V" > VERSION
 NO_INSTALL=1 ./build-app.sh
-rm -f build/Rlogs.zip
-ditto -c -k --keepParent build/Rlogs.app build/Rlogs.zip
+rm -f build.noindex/Rlogs.zip
+ditto -c -k --keepParent build.noindex/Rlogs.app build.noindex/Rlogs.zip
 git add -A
 git commit -m "Release v$V" || true
 git tag "v$V"
 git push origin HEAD --tags
 if [ -n "$NOTES" ]; then
-  gh release create "v$V" build/Rlogs.zip --title "Rlogs $V" --notes "$NOTES"
+  gh release create "v$V" build.noindex/Rlogs.zip --title "Rlogs $V" --notes "$NOTES"
 else
-  gh release create "v$V" build/Rlogs.zip --title "Rlogs $V" --generate-notes
+  gh release create "v$V" build.noindex/Rlogs.zip --title "Rlogs $V" --generate-notes
 fi
 echo "Released v$V"

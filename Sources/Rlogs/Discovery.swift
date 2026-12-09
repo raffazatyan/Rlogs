@@ -19,6 +19,8 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     /// URIs that failed or closed — don't hammer them again.
     private var dead = Set<String>()
     private var androidNames: [String: String] = [:]
+    /// VM identity (pid@startTime) -> client key that owns it.
+    private var vmOwners: [String: String] = [:]
 
     private let browser = NetServiceBrowser()
     private var resolving: [NetService] = []
@@ -61,6 +63,9 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
             },
             onClose: { [weak self] in
                 Task { @MainActor in self?.detach(key) }
+            },
+            claim: { [weak self] identity in
+                await self?.claimVM(identity, key: key) ?? false
             })
         clients[key] = client
         sources[key] = Source(id: key, device: device)
@@ -68,9 +73,16 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
         Task { await client.start() }
     }
 
+    private func claimVM(_ identity: String, key: String) -> Bool {
+        if let owner = vmOwners[identity], owner != key, clients[owner] != nil { return false }
+        vmOwners[identity] = key
+        return true
+    }
+
     private func detach(_ key: String) {
         clients[key] = nil
         sources[key] = nil
+        vmOwners = vmOwners.filter { $0.value != key }
         dead.insert(key)
         publish()
     }
@@ -185,6 +197,13 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
         let pid = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
             .split(separator: "\n").first.map(String.init)
         guard let pid else { return nil }
+        // Flutter's DDS proxy: `dart development-service --vm-service-uri=http://127.0.0.1:PORT/…`
+        let args = Shell.run("/bin/ps", ["-ww", "-o", "args=", "-p", pid])
+        if args.contains("development-service"),
+           let r = args.range(of: #"--vm-service-uri=http://[^:\s]+:(\d+)"#, options: .regularExpression),
+           let vmPort = Int(args[r].split(separator: ":").last ?? ""), vmPort != port {
+            return simulatorName(listeningOn: vmPort)
+        }
         let path = Shell.run("/bin/ps", ["-o", "comm=", "-p", pid])
         guard let r = path.range(of: #"CoreSimulator/Devices/([0-9A-Fa-f-]{36})/"#, options: .regularExpression)
         else { return nil }
