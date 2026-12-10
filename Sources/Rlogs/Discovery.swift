@@ -1,4 +1,5 @@
 import Foundation
+import dnssd
 
 /// A Flutter app Rlogs is attached to.
 struct Source: Identifiable, Hashable {
@@ -24,6 +25,8 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
 
     private let browser = NetServiceBrowser()
     private var resolving: [NetService] = []
+    /// Live TXT queries, keyed by service full name.
+    private var txtQueries: [String: TXTQuery] = [:]
     private var timer: Timer?
 
     init(onEntry: @escaping @Sendable (LogEntry) -> Void, onSourcesChanged: @escaping ([Source]) -> Void) {
@@ -174,19 +177,46 @@ final class Discovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         MainActor.assumeIsolated {
             resolving.removeAll { $0 === sender }
-            guard let txt = sender.txtRecordData() else { return }
-            let dict = NetService.dictionary(fromTXTRecord: txt)
-            let auth = dict["authCode"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            let host = Self.isLocal(sender.hostName) ? "127.0.0.1" : (sender.hostName ?? "127.0.0.1")
-            let path = auth.isEmpty ? "/" : "/\(auth)/"
             // Only apps running on this Mac (iOS simulators). Flutter apps on other people's
             // iPhones in the same Wi-Fi also advertise _dartVmService — ignore them.
-            guard Self.isLocal(sender.hostName),
-                  let url = VMServiceClient.wsURL(from: "http://\(host):\(sender.port)\(path)") else { return }
-            let port = sender.port, fallback = sender.name
+            guard Self.isLocal(sender.hostName) else { return }
+            let port = sender.port, service = sender.name, regtype = sender.type, domain = sender.domain
+            let resolved = sender.txtRecordData()
+                .flatMap { NetService.dictionary(fromTXTRecord: $0)["authCode"] }
+                .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+
             Task.detached {
-                let name = Self.simulatorName(listeningOn: port) ?? fallback
-                await MainActor.run { self.attach(url, device: "iOS Simulator · \(name)") }
+                let name = Self.simulatorName(listeningOn: port) ?? service
+                await MainActor.run {
+                    let device = "iOS Simulator · \(name)"
+                    self.attach(port: port, auth: resolved, device: device)
+                    // NetService hands back just one TXT record. After an app restart mDNS can
+                    // still cache the previous run's record (same name, often the same port,
+                    // stale authCode → 403), so the live one is never tried. Ask for every TXT
+                    // record of this service and try each authCode; stale ones die on handshake.
+                    self.queryAllAuthCodes(service: service, regtype: regtype, domain: domain) { auth in
+                        self.attach(port: port, auth: auth, device: device)
+                    }
+                }
+            }
+        }
+    }
+
+    private func attach(port: Int, auth: String, device: String) {
+        let path = auth.isEmpty ? "/" : "/\(auth)/"
+        guard let url = VMServiceClient.wsURL(from: "http://127.0.0.1:\(port)\(path)") else { return }
+        attach(url, device: device)
+    }
+
+    private func queryAllAuthCodes(service: String, regtype: String, domain: String,
+                                   onAuth: @escaping @MainActor (String) -> Void) {
+        guard let query = TXTQuery(service: service, regtype: regtype, domain: domain, onAuth: onAuth) else { return }
+        let key = query.fullName
+        txtQueries[key] = query
+        // Cached records answer immediately; a few seconds is plenty.
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                if self?.txtQueries[key] === query { self?.txtQueries[key] = nil }
             }
         }
     }
@@ -252,5 +282,46 @@ enum Shell {
         p.waitUntilExit()
         killer.cancel()
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// Streams every TXT record for one Bonjour service and reports each distinct `authCode`.
+@MainActor
+final class TXTQuery {
+    let fullName: String
+    private var ref: DNSServiceRef?
+    private let onAuth: @MainActor (String) -> Void
+    private var reported = Set<String>()
+
+    init?(service: String, regtype: String, domain: String, onAuth: @escaping @MainActor (String) -> Void) {
+        var buf = [CChar](repeating: 0, count: Int(kDNSServiceMaxDomainName))
+        guard DNSServiceConstructFullName(&buf, service, regtype, domain) == kDNSServiceErr_NoError else { return nil }
+        fullName = String(cString: buf)
+        self.onAuth = onAuth
+
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let err = DNSServiceQueryRecord(
+            &ref, 0, 0, fullName, UInt16(kDNSServiceType_TXT), UInt16(kDNSServiceClass_IN),
+            { _, flags, _, error, _, _, _, rdlen, rdata, _, ctx in
+                guard error == kDNSServiceErr_NoError, flags & kDNSServiceFlagsAdd != 0,
+                      let rdata, let ctx else { return }
+                var len: UInt8 = 0
+                guard let ptr = TXTRecordGetValuePtr(rdlen, rdata, "authCode", &len) else { return }
+                let auth = String(decoding: UnsafeRawBufferPointer(start: ptr, count: Int(len)), as: UTF8.self)
+                MainActor.assumeIsolated {
+                    Unmanaged<TXTQuery>.fromOpaque(ctx).takeUnretainedValue().report(auth)
+                }
+            }, ctx)
+        guard err == kDNSServiceErr_NoError, let ref else { return nil }
+        DNSServiceSetDispatchQueue(ref, .main)
+    }
+
+    private func report(_ auth: String) {
+        guard reported.insert(auth).inserted else { return }
+        onAuth(auth)
+    }
+
+    deinit {
+        if let ref { DNSServiceRefDeallocate(ref) }
     }
 }
