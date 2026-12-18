@@ -487,11 +487,8 @@ struct DetailView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Request uri:").foregroundStyle(DT.dim).frame(width: 100, alignment: .leading)
                 URLView(url: entry.url).id(entry.id)
-                    .contextMenu { Button("Copy URL") { copyToPasteboard(entry.url) } }
-                CopyButton(value: entry.url, help: "Copy URL").id(entry.id)
             }
             .font(DT.ui)
-            .textSelection(.disabled)
             Row("Method", entry.method)
             Row("Status", entry.error != nil ? "Error" : entry.statusCode.map(String.init) ?? (entry.isSocket ? "socket.io event" : "Pending"), color: DT.status(entry))
             Row("Duration", entry.durationMs.map { "\($0) ms" } ?? "-")
@@ -559,140 +556,53 @@ let uuidRegex = try! NSRegularExpression(
 /// Placeholder shown for a collapsed id: `{uuid}` for dashed UUIDs, `{id}` for bare hex ids.
 func idLabel(_ value: String) -> String { value.contains("-") ? "{uuid}" : "{id}" }
 
-/// Request URL with dimmed origin and UUIDs / hex ids collapsed to a purple `UUID` / `ID` token.
-/// Hover a token to see the full value; click it to expand/collapse in place.
+/// Request URL as one selectable `Text`: dimmed origin, ids collapsed to a purple
+/// `{id}` / `{uuid}` placeholder. Drag to select any part and ⌘C; click a placeholder
+/// to expand it to the real value in place (and click again to collapse).
 private struct URLView: View {
     let url: String
     @State private var expanded: Set<Int> = []
 
-    private enum Seg { case origin(String), text(String), uuid(String) }
+    private static let scheme = "rlogs-token"
 
-    private var segments: [Seg] {
+    private var attributed: AttributedString {
+        var out = AttributedString()
         var rest = Substring(url)
-        var out: [Seg] = []
         if let comps = URLComponents(string: url), let scheme = comps.scheme, let host = comps.host,
-           let r = url.range(of: "\(scheme)://\(host)\(comps.port.map { ":\($0)" } ?? "")") , r.lowerBound == url.startIndex {
-            out.append(.origin(String(url[r])))
+           let r = url.range(of: "\(scheme)://\(host)\(comps.port.map { ":\($0)" } ?? "")"), r.lowerBound == url.startIndex {
+            var o = AttributedString(String(url[r])); o.foregroundColor = DT.dim
+            out += o
             rest = url[r.upperBound...]
         }
         let str = String(rest)
         let ns = str as NSString
         var last = 0
-        for m in uuidRegex.matches(in: str, range: NSRange(location: 0, length: ns.length)) {
+        for (i, m) in uuidRegex.matches(in: str, range: NSRange(location: 0, length: ns.length)).enumerated() {
             if m.range.location > last {
-                out += Self.chunks(ns.substring(with: NSRange(location: last, length: m.range.location - last)))
+                out += AttributedString(ns.substring(with: NSRange(location: last, length: m.range.location - last)))
             }
-            out.append(.uuid(ns.substring(with: m.range)))
+            let value = ns.substring(with: m.range)
+            var t = AttributedString(expanded.contains(i) ? value : idLabel(value))
+            t.link = URL(string: "\(Self.scheme):\(i)")
+            out += t
             last = m.range.location + m.range.length
         }
-        if last < ns.length { out += Self.chunks(ns.substring(from: last)) }
-        return out
-    }
-
-    /// Splits plain text after URL delimiters so the flow layout can wrap there.
-    private static func chunks(_ s: String) -> [Seg] {
-        var out: [Seg] = [], cur = ""
-        for c in s {
-            cur.append(c)
-            if "/?&=".contains(c) { out.append(.text(cur)); cur = "" }
-        }
-        if !cur.isEmpty { out.append(.text(cur)) }
+        if last < ns.length { out += AttributedString(ns.substring(from: last)) }
         return out
     }
 
     var body: some View {
-        let segs = segments
-        FlowLayout {
-            ForEach(segs.indices, id: \.self) { i in
-                switch segs[i] {
-                case .origin(let s): Text(s).foregroundStyle(DT.dim)
-                case .text(let s): Text(s).foregroundStyle(DT.text)
-                case .uuid(let s): UUIDToken(value: s, open: expanded.contains(i)) {
-                    if expanded.contains(i) { expanded.remove(i) } else { expanded.insert(i) }
+        Text(attributed)
+            .foregroundStyle(DT.text)
+            .tint(DT.jsonKey)
+            .fixedSize(horizontal: false, vertical: true)
+            .environment(\.openURL, OpenURLAction { link in
+                guard link.scheme == Self.scheme, let i = Int(link.absoluteString.dropFirst(Self.scheme.count + 1)) else {
+                    return .systemAction
                 }
-                .contextMenu {
-                    Button(s.contains("-") ? "Copy UUID" : "Copy ID") { copyToPasteboard(s) }
-                    Button("Copy URL") { copyToPasteboard(url) }
-                }
-                }
-            }
-        }
-    }
-}
-
-func copyToPasteboard(_ s: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(s, forType: .string)
-}
-
-/// Small copy icon that flips to a checkmark for a moment after copying.
-private struct CopyButton: View {
-    let value: String
-    let help: String
-    @State private var copied = false
-    var body: some View {
-        Button {
-            copyToPasteboard(value)
-            copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-        } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .foregroundStyle(copied ? DT.ok : DT.dim)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
-    }
-}
-
-private struct UUIDToken: View {
-    let value: String
-    let open: Bool
-    let toggle: () -> Void
-    @State private var hover = false
-    var body: some View {
-        Button(action: toggle) {
-            Text(open ? value : idLabel(value))
-                .foregroundStyle(DT.jsonKey)
-                .underline(hover)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(value)
-        .onHover { h in
-            hover = h
-            if h { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-        }
-            .onDisappear { if hover { NSCursor.pop(); hover = false } }
-    }
-}
-
-/// Left-to-right wrapping layout; children taller lines align to the line top.
-private struct FlowLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let r = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-        return CGSize(width: proposal.width ?? r.width, height: r.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let r = arrange(width: bounds.width, subviews: subviews)
-        for (i, f) in r.frames.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
-                              proposal: ProposedViewSize(f.size))
-        }
-    }
-
-    private func arrange(width: CGFloat, subviews: Subviews) -> (frames: [CGRect], width: CGFloat, height: CGFloat) {
-        var frames: [CGRect] = []
-        var x: CGFloat = 0, y: CGFloat = 0, lineH: CGFloat = 0, maxW: CGFloat = 0
-        for sv in subviews {
-            var size = sv.sizeThatFits(.unspecified)
-            if size.width > width { size = sv.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
-            if x > 0 && x + size.width > width { x = 0; y += lineH; lineH = 0 }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            x += size.width; lineH = max(lineH, size.height); maxW = max(maxW, x)
-        }
-        return (frames, maxW, y + lineH)
+                if expanded.contains(i) { expanded.remove(i) } else { expanded.insert(i) }
+                return .handled
+            })
     }
 }
 
