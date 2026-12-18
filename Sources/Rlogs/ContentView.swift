@@ -487,6 +487,8 @@ struct DetailView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Request uri:").foregroundStyle(DT.dim).frame(width: 100, alignment: .leading)
                 URLView(url: entry.url).id(entry.id)
+                    .contextMenu { Button("Copy URL") { copyToPasteboard(entry.url) } }
+                CopyButton(value: entry.url, help: "Copy URL").id(entry.id)
             }
             .font(DT.ui)
             .textSelection(.disabled)
@@ -554,8 +556,8 @@ func uuidMasked(_ s: String, color: Color) -> Text {
 let uuidRegex = try! NSRegularExpression(
     pattern: "(?<![0-9A-Za-z])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24,})(?![0-9A-Za-z])")
 
-/// Placeholder shown for a collapsed id: `UUID` for dashed UUIDs, `ID` for bare hex ids.
-func idLabel(_ value: String) -> String { value.contains("-") ? "UUID" : "ID" }
+/// Placeholder shown for a collapsed id: `{uuid}` for dashed UUIDs, `{id}` for bare hex ids.
+func idLabel(_ value: String) -> String { value.contains("-") ? "{uuid}" : "{id}" }
 
 /// Request URL with dimmed origin and UUIDs / hex ids collapsed to a purple `UUID` / `ID` token.
 /// Hover a token to see the full value; click it to expand/collapse in place.
@@ -608,9 +610,38 @@ private struct URLView: View {
                 case .uuid(let s): UUIDToken(value: s, open: expanded.contains(i)) {
                     if expanded.contains(i) { expanded.remove(i) } else { expanded.insert(i) }
                 }
+                .contextMenu {
+                    Button(s.contains("-") ? "Copy UUID" : "Copy ID") { copyToPasteboard(s) }
+                    Button("Copy URL") { copyToPasteboard(url) }
+                }
                 }
             }
         }
+    }
+}
+
+func copyToPasteboard(_ s: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(s, forType: .string)
+}
+
+/// Small copy icon that flips to a checkmark for a moment after copying.
+private struct CopyButton: View {
+    let value: String
+    let help: String
+    @State private var copied = false
+    var body: some View {
+        Button {
+            copyToPasteboard(value)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(copied ? DT.ok : DT.dim)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 }
 
