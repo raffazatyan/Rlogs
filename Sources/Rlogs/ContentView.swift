@@ -535,7 +535,7 @@ private struct Row: View {
     }
 }
 
-/// Text with every UUID replaced by a purple `UUID` placeholder.
+/// Text with every UUID / hex id replaced by a purple `UUID` / `ID` placeholder.
 func uuidMasked(_ s: String, color: Color) -> Text {
     let ns = s as NSString
     var out = Text(""), last = 0
@@ -543,17 +543,21 @@ func uuidMasked(_ s: String, color: Color) -> Text {
         if m.range.location > last {
             out = out + Text(ns.substring(with: NSRange(location: last, length: m.range.location - last))).foregroundColor(color)
         }
-        out = out + Text("UUID").foregroundColor(DT.jsonKey)
+        out = out + Text(idLabel(ns.substring(with: m.range))).foregroundColor(DT.jsonKey)
         last = m.range.location + m.range.length
     }
     if last < ns.length { out = out + Text(ns.substring(from: last)).foregroundColor(color) }
     return out
 }
 
+/// Matches UUIDs and bare hex ids (24+ hex chars, e.g. Mongo ObjectId or 32-char ids).
 let uuidRegex = try! NSRegularExpression(
-    pattern: "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    pattern: "(?<![0-9A-Za-z])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24,})(?![0-9A-Za-z])")
 
-/// Request URL with dimmed origin and UUIDs collapsed to a purple `UUID` token.
+/// Placeholder shown for a collapsed id: `UUID` for dashed UUIDs, `ID` for bare hex ids.
+func idLabel(_ value: String) -> String { value.contains("-") ? "UUID" : "ID" }
+
+/// Request URL with dimmed origin and UUIDs / hex ids collapsed to a purple `UUID` / `ID` token.
 /// Hover a token to see the full value; click it to expand/collapse in place.
 private struct URLView: View {
     let url: String
@@ -617,7 +621,7 @@ private struct UUIDToken: View {
     @State private var hover = false
     var body: some View {
         Button(action: toggle) {
-            Text(open ? value : "UUID")
+            Text(open ? value : idLabel(value))
                 .foregroundStyle(DT.jsonKey)
                 .underline(hover)
                 .contentShape(Rectangle())
